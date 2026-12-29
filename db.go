@@ -4359,7 +4359,8 @@ type RestoreOptions struct {
 	IntegrityCheck IntegrityCheckMode
 
 	// OnRestored runs once before entering follow mode. It is called for both
-	// full restore and crash-recovery resume paths.
+	// full restore and crash-recovery resume paths. On resume it runs after
+	// pending replica updates have been applied.
 	OnRestored func() error
 }
 

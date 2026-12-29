@@ -4054,6 +4054,74 @@ func TestReplica_Restore_Follow_CrashRecovery(t *testing.T) {
 	}
 }
 
+// TestReplica_Restore_Follow_ResumeCatchesUpBeforeOnRestored resumes a follow
+// file that is behind the replica. OnRestored must see the replica's latest
+// data rather than waiting a full follow interval for the first poll.
+func TestReplica_Restore_Follow_ResumeCatchesUpBeforeOnRestored(t *testing.T) {
+	ctx := context.Background()
+
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	db.Replica.Client = file.NewReplicaClient(t.TempDir())
+	r := db.Replica
+	if err := r.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// The interval is long enough that only a catch-up before OnRestored can
+	// apply the row written while the follower was down.
+	outputPath := t.TempDir() + "/follower.db"
+	restore := func(want int) {
+		t.Helper()
+		followCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var got int
+		err := r.Restore(followCtx, litestream.RestoreOptions{
+			OutputPath:     outputPath,
+			Follow:         true,
+			FollowInterval: time.Hour,
+			OnRestored: func() error {
+				defer cancel()
+				followerDB := testingutil.MustOpenSQLDB(t, outputPath)
+				defer followerDB.Close()
+				return followerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM test`).Scan(&got)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("rows visible in OnRestored=%d, want %d", got, want)
+		}
+	}
+	restore(0)
+
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO test VALUES (1, 'while-down')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restore(1)
+}
+
 // TestReplica_Restore_Follow_ResumeAheadOfSnapshot resumes a follow file whose saved
 // TXID is ahead of the latest snapshot, which must succeed since the deltas still exist.
 func TestReplica_Restore_Follow_ResumeAheadOfSnapshot(t *testing.T) {

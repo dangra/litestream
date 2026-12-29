@@ -1043,7 +1043,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 			}
 
 			r.Logger().Info("resuming follow mode from crash recovery", "txid", txid, "output", opt.OutputPath)
-			return r.followWithCallback(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout, opt.OnRestored)
+			return r.followWithCallback(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout, true, opt.OnRestored)
 		}
 	}
 
@@ -1176,7 +1176,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		if err := WriteTXIDFile(opt.OutputPath, maxTXID); err != nil {
 			return fmt.Errorf("write initial txid file: %w", err)
 		}
-		return r.followWithCallback(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout, opt.OnRestored)
+		return r.followWithCallback(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout, false, opt.OnRestored)
 	}
 
 	if restoredTXID != nil {
@@ -1336,10 +1336,13 @@ func sweepFollowSpools(outputPath string) error {
 // applying them to the restored database. It blocks until the context is
 // cancelled (e.g. Ctrl+C). Returns nil on clean shutdown.
 func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration) error {
-	return r.followWithCallback(ctx, outputPath, lastTXID, interval, lockTimeout, nil)
+	return r.followWithCallback(ctx, outputPath, lastTXID, interval, lockTimeout, false, nil)
 }
 
-func (r *Replica) followWithCallback(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration, onRestored func() error) error {
+// followWithCallback follows the replica and calls onRestored once before
+// polling starts. If catchUp is set, pending updates are applied before
+// onRestored so a resumed follower is not handed to its consumer while stale.
+func (r *Replica) followWithCallback(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration, catchUp bool, onRestored func() error) error {
 	walPath := outputPath + "-wal"
 	if info, err := os.Stat(walPath); err == nil {
 		if info.Size() > 0 {
@@ -1385,6 +1388,35 @@ func (r *Replica) followWithCallback(ctx context.Context, outputPath string, las
 		}
 	}
 
+	// poll applies any new LTX files and reports whether follow mode is done.
+	poll := func() (bool, error) {
+		newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize, lockTimeout)
+		if err != nil {
+			err = fmt.Errorf("follow: apply updates: %w", err)
+		}
+		if newTXID > lastTXID {
+			if writeErr := WriteTXIDFile(outputPath, newTXID); writeErr != nil {
+				return true, errors.Join(err, fmt.Errorf("write txid file: %w", writeErr))
+			}
+			r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
+			lastTXID = newTXID
+		}
+		if err != nil {
+			if ctx.Err() != nil && onlyContextError(err, ctx.Err()) {
+				r.Logger().Info("follow mode stopped")
+				return true, nil
+			}
+			return true, err
+		}
+		return false, nil
+	}
+
+	if catchUp {
+		if done, err := poll(); done {
+			return err
+		}
+	}
+
 	if ctx.Err() != nil {
 		r.Logger().Info("follow mode stopped")
 		return nil
@@ -1407,22 +1439,7 @@ func (r *Replica) followWithCallback(ctx context.Context, outputPath string, las
 			r.Logger().Info("follow mode stopped")
 			return nil
 		case <-ticker.C:
-			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize, lockTimeout)
-			if err != nil {
-				err = fmt.Errorf("follow: apply updates: %w", err)
-			}
-			if newTXID > lastTXID {
-				if writeErr := WriteTXIDFile(outputPath, newTXID); writeErr != nil {
-					return errors.Join(err, fmt.Errorf("write txid file: %w", writeErr))
-				}
-				r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
-				lastTXID = newTXID
-			}
-			if err != nil {
-				if ctx.Err() != nil && onlyContextError(err, ctx.Err()) {
-					r.Logger().Info("follow mode stopped")
-					return nil
-				}
+			if done, err := poll(); done {
 				return err
 			}
 		}
